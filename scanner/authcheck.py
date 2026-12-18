@@ -1,13 +1,25 @@
 """
-Authentication checks: login page exposure, brute-force protection,
-default credential testing, CAPTCHA detection, lockout behaviour.
-Active checks — only runs with --active flag.
+WordPress authentication checks: login page exposure, CAPTCHA, lockout
+behaviour, xmlrpc multicall amplification, and (opt-in) default credentials.
+Active checks — only runs with --active.
+
+Order matters here. The lockout test deliberately gets the scanner's IP
+throttled, so everything that needs a working login form runs before it.
+
+Default-credential testing is opt-in (--test-default-creds). It submits
+real login attempts against real accounts, which on a production site can
+lock genuine users out and will show up in the client's security logs.
+That needs to be an explicit decision by the tester, not a side effect of
+--active.
 """
 
 import re
+
 from colorama import Fore, Style
+
+from utils import redact
 from utils.http import get, post
-from utils.severity import finding, badge, CRITICAL, HIGH, MEDIUM, LOW, INFO
+from utils.severity import finding, badge, CRITICAL, MEDIUM, LOW, CONFIRMED, TENTATIVE
 
 DEFAULT_CREDS = [
     ("admin", "admin"),
@@ -18,130 +30,170 @@ DEFAULT_CREDS = [
     ("admin", "letmein"),
 ]
 
+MAX_USERS_FOR_CRED_TEST = 3
+LOCKOUT_ATTEMPTS        = 10
 
-def check_login_page_exposed(base_url):
-    findings = []
-    url = f"{base_url.rstrip('/')}/wp-login.php"
-    resp = get(url)
-    if resp and resp.status_code == 200 and "user_login" in resp.text:
-        findings.append(finding(
-            title="WordPress Login Page Publicly Accessible",
-            severity=LOW,
-            description="The wp-login.php page is publicly accessible with no access restriction.",
-            impact="Enables targeted brute-force attacks against discovered usernames. Increases attack surface.",
-            remediation="Restrict access to wp-login.php by IP via .htaccess or server config. Consider renaming via a plugin like WPS Hide Login.",
-            evidence=f"HTTP 200 at {url}",
-        ))
-    return findings
+LOCKOUT_PATTERNS = [
+    r"too many failed login", r"locked out", r"temporarily blocked", r"too many attempts",
+    r"slow down", r"rate limit", r"attempts? remaining", r"exceeded the maximum number of login",
+    r"access from your area has been temporarily limited",
+]
+
+CAPTCHA_PATTERNS = [r"g-recaptcha", r"recaptcha", r"hcaptcha", r"cf-turnstile", r"captcha"]
 
 
-def check_captcha(base_url):
-    url = f"{base_url.rstrip('/')}/wp-login.php"
-    resp = get(url)
+def _login_url(base_url):
+    return f"{base_url}/wp-login.php"
+
+
+def _login_form(base_url):
+    """Returns the wp-login.php response if it is a real WordPress login form, else None."""
+    resp = get(_login_url(base_url))
+    if resp is not None and resp.status_code == 200 and "user_login" in resp.text and "wp-submit" in resp.text:
+        return resp
+    return None
+
+
+def _is_locked_out(resp):
     if resp is None:
-        return None
-    captcha_patterns = [
-        r"g-recaptcha", r"recaptcha", r"hcaptcha", r"cf-turnstile",
-        r"captcha", r"turnstile", r"math.*captcha"
-    ]
-    for p in captcha_patterns:
-        if re.search(p, resp.text, re.I):
-            return True
-    return False
+        return False
+    if resp.status_code in (429, 403, 503):
+        return True
+    return any(re.search(p, resp.text, re.I) for p in LOCKOUT_PATTERNS)
 
 
-def check_lockout(base_url):
-    """
-    Send 5 failed logins and check if the 6th is blocked.
-    Returns True if lockout/rate-limiting is detected.
-    """
-    url = f"{base_url.rstrip('/')}/wp-login.php"
-    findings = []
-    blocked = False
+def _attempt_login(base_url, username, password):
+    """One login attempt. Returns (response, logged_in)."""
+    resp = post(_login_url(base_url), data={
+        "log": username,
+        "pwd": password,
+        "wp-submit": "Log In",
+        "redirect_to": f"{base_url}/wp-admin/",
+        "testcookie": "1",
+    }, headers={"Cookie": "wordpress_test_cookie=WP%20Cookie%20check"}, allow_redirects=False)
 
-    for i in range(6):
-        resp = post(url, data={
-            "log": "lockout_test_user_xzqw",
-            "pwd": f"wrong_password_{i}",
-            "wp-submit": "Log+In",
-            "redirect_to": "/wp-admin/",
-            "testcookie": "1",
-        })
-        if resp is None:
-            break
-        if resp.status_code in (429, 403, 503):
-            blocked = True
-            break
-        lockout_patterns = [
-            r"too many failed login",
-            r"locked out",
-            r"temporarily blocked",
-            r"too many attempts",
-            r"slow down",
-            r"rate limit",
-        ]
-        for p in lockout_patterns:
-            if re.search(p, resp.text, re.I):
-                blocked = True
-                break
-        if blocked:
-            break
+    if resp is None:
+        return None, False
 
-    if not blocked:
-        findings.append(finding(
-            title="No Login Brute-Force Protection Detected",
-            severity=HIGH,
-            description="After 6 failed login attempts, the WordPress login page did not block or throttle requests.",
-            impact="An attacker can brute-force login credentials without being locked out. Combined with a known username, this is a direct path to account takeover.",
-            remediation="Install a login protection plugin (Wordfence, Limit Login Attempts Reloaded, or similar). Enable lockout after 5 failed attempts.",
-            evidence="6 consecutive failed logins returned no lockout response",
-        ))
-    else:
-        print(f"{Fore.GREEN}[+] Login lockout/rate-limiting is active{Style.RESET_ALL}")
+    # The only reliable success signal: WordPress issues the logged-in cookie.
+    # (Checking for "wp-admin" in the final URL misses interstitials such as
+    # the admin e-mail confirmation screen, and can match error redirects.)
+    set_cookie = resp.headers.get("Set-Cookie", "")
+    return resp, "wordpress_logged_in_" in set_cookie
 
-    return findings
+
+def check_login_page_exposed(base_url, form):
+    if form is None:
+        return []
+    return [finding(
+        title       = "WordPress Login Page Publicly Accessible",
+        severity    = LOW,
+        confidence  = CONFIRMED,
+        description = "The wp-login.php page is publicly accessible with no access restriction.",
+        impact      = "Enables targeted password guessing against discovered usernames.",
+        remediation = "Restrict wp-login.php by IP or SSO where practical, and enforce MFA for all privileged accounts.",
+        evidence    = "HTTP 200, login form present",
+        url         = _login_url(base_url),
+    )]
+
+
+def check_captcha(form):
+    if form is None:
+        return []
+    if any(re.search(p, form.text, re.I) for p in CAPTCHA_PATTERNS):
+        print(f"{Fore.GREEN}[+] CAPTCHA detected on login page{Style.RESET_ALL}")
+        return []
+    return [finding(
+        title       = "No CAPTCHA on Login Page",
+        severity    = LOW,
+        confidence  = TENTATIVE,
+        description = "No CAPTCHA or bot challenge was found in the WordPress login form markup.",
+        impact      = "Automated login attempts are not challenged. (Invisible, risk-based challenges would not be seen by this check.)",
+        remediation = "Add a bot challenge to the login form, or front it with a WAF rule that does the same.",
+        evidence    = "No CAPTCHA pattern in wp-login.php HTML",
+    )]
 
 
 def check_default_creds(base_url, discovered_users=None):
-    """Test a small set of default/common credentials."""
+    """Opt-in. Tries a handful of default/obvious passwords, stops at the first sign of lockout."""
     findings = []
-    url = f"{base_url.rstrip('/')}/wp-login.php"
-    creds_to_test = list(DEFAULT_CREDS)
+    creds    = list(DEFAULT_CREDS)
 
-    if discovered_users:
-        for u in discovered_users:
-            slug = u.get("slug") or u.get("name", "")
-            if slug:
-                creds_to_test.insert(0, (slug, slug))
-                creds_to_test.insert(0, (slug, "password"))
-                creds_to_test.insert(0, (slug, "123456"))
+    for u in (discovered_users or [])[:MAX_USERS_FOR_CRED_TEST]:
+        slug = u.get("slug") or ""
+        if slug:
+            creds = [(slug, slug), (slug, "password")] + creds
 
-    for username, password in creds_to_test:
-        resp = post(url, data={
-            "log": username,
-            "pwd": password,
-            "wp-submit": "Log+In",
-            "redirect_to": "/wp-admin/",
-            "testcookie": "1",
-        }, allow_redirects=True)
+    seen = set()
+    for username, password in creds:
+        if (username, password) in seen:
+            continue
+        seen.add((username, password))
 
+        resp, logged_in = _attempt_login(base_url, username, password)
         if resp is None:
             continue
 
-        if resp.status_code == 200 and "wp-admin" in resp.url:
+        if logged_in:
             findings.append(finding(
-                title=f"Default Credentials Valid: {username} / {password}",
-                severity=CRITICAL,
-                description=f"The credential pair {username}:{password} successfully authenticated to wp-admin.",
-                impact="Full administrative access to the WordPress installation. Complete site compromise.",
-                remediation="Change the password immediately. Enforce strong password policy. Enable MFA.",
-                evidence=f"Successful login: {username}:{password} -> {resp.url}",
+                title       = f"Weak / Default Credentials Valid for User '{username}'",
+                severity    = CRITICAL,
+                confidence  = CONFIRMED,
+                description = f"WordPress issued a logged-in session cookie for user '{username}' with a default or trivially guessable password.",
+                impact      = "Authenticated access to WordPress as this user. For an administrator this is complete site compromise.",
+                remediation = "Change the password immediately, review the account's recent activity, enforce a strong password policy and MFA.",
+                # The password is masked in the report, it is printed once to the terminal for the tester.
+                evidence    = f"Login as '{username}' succeeded. Password: {redact.secret(password, keep=1)}",
+                url         = _login_url(base_url),
             ))
             print(f"{Fore.RED}[!!!] VALID CREDENTIALS: {username} / {password}{Style.RESET_ALL}")
             break
 
-        if "incorrect" in resp.text.lower() or "invalid" in resp.text.lower():
-            continue
+        if _is_locked_out(resp):
+            print(f"{Fore.YELLOW}    [i] Lockout triggered during credential test, stopping{Style.RESET_ALL}")
+            break
+
+    return findings
+
+
+def check_lockout(base_url):
+    """
+    Send LOCKOUT_ATTEMPTS failed logins for a user that does not exist and
+    watch for blocking. Using a non-existent user means no real account can
+    be locked by this test.
+    """
+    findings = []
+    processed = 0
+
+    for i in range(LOCKOUT_ATTEMPTS):
+        resp, _ = _attempt_login(base_url, "lotr_lockout_probe_xzqw", f"wrong_password_{i}")
+        if resp is None:
+            break
+        if _is_locked_out(resp):
+            print(f"{Fore.GREEN}[+] Login lockout / rate limiting triggered after {i + 1} attempt(s){Style.RESET_ALL}")
+            return findings
+        if "login_error" in resp.text or "wp-submit" in resp.text:
+            processed += 1
+
+    # Only draw a conclusion if WordPress really processed the attempts.
+    if processed >= LOCKOUT_ATTEMPTS - 1:
+        findings.append(finding(
+            title       = f"No Login Lockout Observed After {LOCKOUT_ATTEMPTS} Failed Attempts",
+            severity    = MEDIUM,
+            confidence  = TENTATIVE,
+            description = (
+                f"{LOCKOUT_ATTEMPTS} consecutive failed logins were processed without any block, delay "
+                f"message or rate-limit response."
+            ),
+            impact      = (
+                "Password guessing against the login form is not throttled at this volume. A lockout "
+                f"threshold higher than {LOCKOUT_ATTEMPTS} (some plugins default to 20), or one keyed on "
+                "existing usernames only, would not be seen by this test."
+            ),
+            remediation = "Enable login attempt limiting (Wordfence, Limit Login Attempts Reloaded, or a WAF rate rule) and confirm its threshold.",
+            evidence    = f"{processed} of {LOCKOUT_ATTEMPTS} failed attempts returned the normal login error page",
+            url         = _login_url(base_url),
+        ))
 
     return findings
 
@@ -169,100 +221,68 @@ def _build_multicall_payload(attempt_count):
 
 def check_xmlrpc_bruteforce(base_url):
     """
-    Test whether system.multicall genuinely batches multiple auth attempts
-    into a single request — the actual amplification vector, independent
-    of whether any individual credential pair is valid.
-
-    We send 3 distinct fake login attempts in one multicall and count how
-    many individual results come back. If multicall is disabled or blocked,
-    WordPress returns a single top-level fault (method not found) instead
-    of processing each item. If all 3 come back as separate results, the
-    server processed all 3 attempts in one HTTP request — that's the
-    amplification vulnerability, regardless of the fault content of each.
+    Does system.multicall process several login attempts inside one HTTP
+    request? Three attempts for a non-existent user are batched; if three
+    separate per-call faults come back, each was processed individually.
+    A single top-level fault means multicall itself was refused.
     """
-    findings     = []
-    url          = f"{base_url.rstrip('/')}/xmlrpc.php"
+    findings      = []
+    url           = f"{base_url}/xmlrpc.php"
     attempt_count = 3
 
-    payload = _build_multicall_payload(attempt_count)
-    resp    = post(url, data=payload, headers={"Content-Type": "text/xml"})
-
+    resp = post(url, data=_build_multicall_payload(attempt_count), headers={"Content-Type": "text/xml"})
     if resp is None or resp.status_code != 200 or "<methodResponse>" not in resp.text:
         return findings
 
-    # A single top-level fault means multicall itself was rejected —
-    # e.g. "server error, requested method does not exist" (-32601).
-    # This is the expected secure response when multicall is disabled.
-    top_level_fault = resp.text.count("<fault>") == 1 and resp.text.count("<struct>") <= 2
+    fault_codes = len(re.findall(r"<name>\s*faultCode\s*</name>", resp.text))
+    top_level   = bool(re.search(r"<methodResponse>\s*<fault>", resp.text))
 
-    if top_level_fault:
-        return findings  # multicall blocked — not vulnerable
-
-    # Count how many individual result structs came back inside the
-    # outer <array><data> block. Each processed attempt produces its
-    # own <value> entry, whether it succeeded or failed individually.
-    result_count = resp.text.count("<member><name>faultCode</name>") \
-                 + resp.text.count("<member><name>faultString</name>") \
-                 + resp.text.count("isAdmin")  # present in successful wp.getUsersBlogs results
-
-    # Rough proxy: did the server produce roughly as many result entries
-    # as attempts we sent? If so, it processed each one individually.
-    individual_results = resp.text.count("<value><struct>") + resp.text.count("<value><array>")
-
-    if individual_results >= attempt_count or result_count >= attempt_count:
+    if not top_level and fault_codes >= attempt_count:
         findings.append(finding(
             title       = "xmlrpc.php system.multicall Batches Multiple Auth Attempts",
             severity    = MEDIUM,
+            confidence  = CONFIRMED,
             description = (
-                f"Sending {attempt_count} distinct login attempts wrapped in a single "
-                f"system.multicall request returned {attempt_count} individually "
-                f"processed results, confirming the server processes each attempt "
-                f"separately within one HTTP request."
+                f"{attempt_count} login attempts wrapped in one system.multicall request each came back "
+                f"with their own result, so the server evaluated all of them from a single HTTP request."
             ),
-            impact = (
-                "An attacker can test hundreds of password guesses in a single HTTP "
-                "request via multicall, bypassing IP-based or per-request rate limiting "
-                "that only counts requests, not attempts within a request."
+            impact      = (
+                "Hundreds of password guesses fit in one request, defeating rate limits that count "
+                "requests rather than login attempts."
             ),
-            remediation = (
-                "Disable xmlrpc.php entirely if not needed. If required, restrict access "
-                "to trusted IPs and disable system.multicall specifically via a plugin "
-                "such as Disable XML-RPC."
-            ),
-            evidence = f"{attempt_count} attempts sent, {individual_results} individual results returned",
+            remediation = "Disable xmlrpc.php if unused. Otherwise block system.multicall and restrict xmlrpc.php to trusted IPs.",
+            evidence    = f"{attempt_count} attempts sent in one request, {fault_codes} individual results returned",
+            url         = url,
         ))
-        print(f"{Fore.YELLOW}[!] xmlrpc multicall batches multiple auth attempts{Style.RESET_ALL}")
 
     return findings
 
 
-def run(base_url, discovered_users=None):
+def run(base_url, discovered_users=None, test_default_creds=False):
     print(f"{Fore.CYAN}[*] Running authentication checks (active)...{Style.RESET_ALL}")
     findings = []
 
-    for fn, args in [
-        (check_login_page_exposed, (base_url,)),
-        (check_xmlrpc_bruteforce,  (base_url,)),
-        (check_lockout,            (base_url,)),
-        (check_default_creds,      (base_url, discovered_users)),
-    ]:
-        results = fn(*args)
-        for f in results:
+    form = _login_form(base_url)
+    if form is None:
+        print(f"{Fore.YELLOW}    [i] No standard login form at /wp-login.php (hidden, moved or blocked): "
+              f"login-form checks skipped{Style.RESET_ALL}")
+
+    checks = [
+        lambda: check_login_page_exposed(base_url, form),
+        lambda: check_captcha(form),
+        lambda: check_xmlrpc_bruteforce(base_url),
+    ]
+
+    if form is not None:
+        if test_default_creds:
+            checks.append(lambda: check_default_creds(base_url, discovered_users))
+        else:
+            print(f"{Fore.YELLOW}    [i] Default-credential test not run (opt in with --test-default-creds){Style.RESET_ALL}")
+        checks.append(lambda: check_lockout(base_url))   # always last: it gets this IP throttled
+
+    for check_fn in checks:
+        for f in check_fn():
             findings.append(f)
             print(f"  {badge(f['severity'])} {f['title']}")
-
-    captcha = check_captcha(base_url)
-    if captcha is False:
-        findings.append(finding(
-            title="No CAPTCHA on Login Page",
-            severity=LOW,
-            description="No CAPTCHA or bot-detection challenge was found on the WordPress login page.",
-            impact="Automated login attempts are not challenged, making brute-force attacks easier.",
-            remediation="Add CAPTCHA to the login page using a plugin such as Google reCAPTCHA or hCaptcha.",
-            evidence="No CAPTCHA pattern detected in wp-login.php HTML",
-        ))
-        print(f"  {badge('Low')} No CAPTCHA on login page")
-    elif captcha:
-        print(f"{Fore.GREEN}[+] CAPTCHA detected on login page{Style.RESET_ALL}")
 
     return findings

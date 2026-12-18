@@ -1,144 +1,120 @@
 """
-Information disclosure checks: PHP path errors, wp-json private post exposure,
-comment author email harvesting, Jetpack/Yoast data leaks, mu-plugins detection.
+Information disclosure checks: PHP path errors, non-public content and
+personal data exposed through the REST API.
+
+Evidence in this module can contain personal data (e-mail addresses).
+It is masked through utils.redact before it reaches a report.
 """
 
 import re
+
 from colorama import Fore, Style
+
+from utils import redact
 from utils.http import get
-from utils.severity import finding, badge, HIGH, MEDIUM, LOW, INFO
+from utils.severity import finding, badge, HIGH, MEDIUM, LOW, CONFIRMED
+
+# A filesystem path as PHP prints it in an error: "... in /var/www/html/x.php on line 3".
+# Matching the error shape (not just "/home/...") is what keeps ordinary
+# links such as href="/home/about" from being reported as path disclosure.
+PATH_IN_ERROR = re.compile(
+    r"\sin\s(?:<b>)?((?:/|[A-Za-z]:\\)[^<>\n\"']{2,200}?\.php)(?:</b>)?(?:\son line\s|:\d+)", re.I)
+
+
+def _json_list(url):
+    resp = get(url)
+    if resp is None or resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, list) else None
 
 
 def check_path_disclosure(base_url):
+    """Core files that throw a PHP error when requested directly, if display_errors is on."""
     findings = []
     triggers = [
-        "/?author=9999999",
         "/wp-includes/rss-functions.php",
-        "/wp-admin/admin-ajax.php",
+        "/wp-includes/blocks/archives.php",
+        "/wp-content/themes/twentytwentyone/index.php",
+        "/wp-content/plugins/akismet/class.akismet.php",
+        "/?author[]=1",
     ]
-    path_pattern = re.compile(r"(/home/|/var/www/|/srv/|/usr/share/nginx/|C:\\|/opt/)[^\s<\"']+", re.I)
-
     for path in triggers:
-        resp = get(base_url.rstrip("/") + path)
-        if resp and resp.status_code in (200, 400, 500):
-            m = path_pattern.search(resp.text)
-            if m:
+        resp = get(base_url + path)
+        if resp is None:
+            continue
+        m = PATH_IN_ERROR.search(resp.text)
+        if m:
+            findings.append(finding(
+                title       = "Full Server Path Disclosed in PHP Error",
+                severity    = LOW,
+                confidence  = CONFIRMED,
+                description = f"Requesting {path} produced a PHP error message containing an absolute file path.",
+                impact      = "Reveals the server's directory layout and hosting account name, and shows display_errors is enabled.",
+                remediation = "Set display_errors = Off for production and deny direct access to PHP files under wp-includes and wp-content.",
+                evidence    = f"Path: {m.group(1)[:160]}",
+                url         = base_url + path,
+            ))
+            break
+    return findings
+
+
+def check_wpjson_private_posts(base_url):
+    """
+    Ask the REST API for content in non-public states and check the STATUS
+    of what comes back. Only an item that is really draft/private/pending/
+    future counts. (The media listing was previously included, which is
+    public on every WordPress site and was reported every time.)
+    """
+    findings = []
+    non_public = {"draft", "private", "pending", "future", "trash", "auto-draft"}
+
+    for kind in ("posts", "pages"):
+        for status in ("draft", "private", "pending", "future"):
+            data = _json_list(f"{base_url}/wp-json/wp/v2/{kind}?status={status}&per_page=5")
+            if not data:
+                continue
+            leaked = [i for i in data if isinstance(i, dict) and i.get("status") in non_public]
+            if leaked:
                 findings.append(finding(
-                    title="Full Server Path Disclosed in Response",
-                    severity=MEDIUM,
-                    description=f"A server-side file path was found in the response from {path}.",
-                    impact="Reveals server directory structure, helping attackers target file inclusion or path traversal attacks.",
-                    remediation="Disable PHP error display on production (display_errors = Off in php.ini). Set WP_DEBUG to false.",
-                    evidence=f"Path found: {m.group(0)[:120]}",
+                    title       = f"REST API Returns Non-Public {kind.capitalize()} Without Authentication",
+                    severity    = HIGH,
+                    confidence  = CONFIRMED,
+                    description = f"/wp-json/wp/v2/{kind}?status={status} returned {len(leaked)} item(s) whose status is '{leaked[0].get('status')}' to an unauthenticated request.",
+                    impact      = "Unpublished or private content is readable by anyone.",
+                    remediation = "A plugin or custom code is overriding REST permission checks. Find and fix the permission_callback involved.",
+                    evidence    = f"{len(leaked)} item(s), first ID: {leaked[0].get('id')}",
+                    url         = f"{base_url}/wp-json/wp/v2/{kind}?status={status}",
                 ))
                 break
     return findings
 
 
-def check_wpjson_private_posts(base_url):
+def check_rest_email_exposure(base_url):
+    """E-mail addresses returned to anonymous REST requests (comments and users)."""
     findings = []
-    endpoints = [
-        "/wp-json/wp/v2/posts?status=draft",
-        "/wp-json/wp/v2/posts?status=private",
-        "/wp-json/wp/v2/pages?status=draft",
-        "/wp-json/wp/v2/media?per_page=5",
-    ]
-    for ep in endpoints:
-        resp = get(base_url.rstrip("/") + ep)
-        if resp and resp.status_code == 200:
-            try:
-                data = resp.json()
-                if isinstance(data, list) and len(data) > 0:
-                    findings.append(finding(
-                        title=f"wp-json Exposes Non-Public Content: {ep.split('?')[0]}",
-                        severity=MEDIUM,
-                        description=f"The REST API endpoint {ep} returned content that may include non-public posts or media.",
-                        impact="Draft, private, or unpublished content may be readable without authentication.",
-                        remediation="Review REST API permissions. Disable public access to sensitive post types via the REST API or a plugin.",
-                        evidence=f"Endpoint returned {len(data)} item(s)",
-                    ))
-            except ValueError:
-                pass
-    return findings
-
-
-def check_comment_email_harvest(base_url):
-    findings = []
-    resp = get(f"{base_url.rstrip('/')}/wp-json/wp/v2/comments?per_page=5")
-    if resp and resp.status_code == 200:
-        try:
-            data = resp.json()
-            emails = []
-            for comment in data:
-                author_email = comment.get("author_email", "")
-                if author_email and "@" in author_email:
-                    emails.append(author_email)
-            if emails:
-                findings.append(finding(
-                    title="Comment Author Email Addresses Exposed via REST API",
-                    severity=MEDIUM,
-                    description="The wp-json/wp/v2/comments endpoint returns commenter email addresses.",
-                    impact="Email addresses can be harvested for phishing or used to enumerate valid accounts.",
-                    remediation="Filter email fields from the REST API response. Use a plugin to disable comment author email exposure.",
-                    evidence=f"Emails found: {', '.join(emails[:3])}{'...' if len(emails) > 3 else ''}",
-                ))
-        except ValueError:
-            pass
-    return findings
-
-
-def check_yoast_sitemap_leak(base_url):
-    findings = []
-    resp = get(f"{base_url.rstrip('/')}/wp-sitemap-users-1.xml")
-    if resp and resp.status_code == 200 and "<urlset" in resp.text:
-        usernames = re.findall(r"/author/([^/]+)/", resp.text)
-        if usernames:
+    for label, url, field in [
+        ("comments", f"{base_url}/wp-json/wp/v2/comments?per_page=20", "author_email"),
+        ("users",    f"{base_url}/wp-json/wp/v2/users?per_page=20",    "email"),
+    ]:
+        data = _json_list(url)
+        if not data:
+            continue
+        emails = [i.get(field) for i in data if isinstance(i, dict) and isinstance(i.get(field), str) and "@" in i.get(field)]
+        if emails:
             findings.append(finding(
-                title="Yoast/Core Sitemap Leaks Author Usernames",
-                severity=LOW,
-                description="The WordPress user sitemap exposes author slugs which often match login usernames.",
-                impact="Username enumeration via sitemap. Reduces brute-force complexity.",
-                remediation="Disable the user sitemap in Yoast SEO settings or via a filter hook.",
-                evidence=f"Usernames found: {', '.join(set(usernames[:5]))}",
+                title       = f"E-mail Addresses Exposed via REST API ({label})",
+                severity    = MEDIUM,
+                confidence  = CONFIRMED,
+                description = f"/wp-json/wp/v2/{label} returns the '{field}' field to unauthenticated requests.",
+                impact      = "Personal data disclosure. Addresses can be harvested for phishing or credential stuffing.",
+                remediation = "WordPress core does not expose this field publicly: a plugin or custom code is adding it. Remove the field from the public REST response.",
+                evidence    = f"{len(emails)} address(es) returned, e.g. {redact.email(emails[0])}",
+                url         = url,
             ))
-    return findings
-
-
-def check_mu_plugins(base_url):
-    findings = []
-    resp = get(f"{base_url.rstrip('/')}/wp-content/mu-plugins/")
-    if resp and resp.status_code == 200 and ("Index of" in resp.text or "mu-plugins" in resp.text):
-        findings.append(finding(
-            title="Must-Use Plugins Directory Listing Exposed",
-            severity=MEDIUM,
-            description="The wp-content/mu-plugins/ directory is publicly listable.",
-            impact="Reveals must-use plugins, their names, and versions. May expose custom business logic.",
-            remediation="Disable directory listing in web server config (Options -Indexes in Apache or autoindex off in Nginx).",
-            evidence=f"Directory listing accessible at /wp-content/mu-plugins/",
-        ))
-    return findings
-
-
-def check_wp_json_full_dump(base_url):
-    findings = []
-    resp = get(f"{base_url.rstrip('/')}/wp-json/")
-    if resp and resp.status_code == 200:
-        try:
-            data = resp.json()
-            name = data.get("name", "")
-            description = data.get("description", "")
-            url = data.get("url", "")
-            if name or description:
-                findings.append(finding(
-                    title="wp-json Root Endpoint Exposes Site Metadata",
-                    severity=INFO,
-                    description="The WordPress REST API root endpoint discloses site name, description, and URL structure.",
-                    impact="Useful for attacker reconnaissance. Confirms WordPress installation and reveals site configuration.",
-                    remediation="Restrict the REST API to authenticated users if it is not needed publicly.",
-                    evidence=f"Name: {name} | Description: {description[:80]}",
-                ))
-        except ValueError:
-            pass
     return findings
 
 
@@ -146,16 +122,10 @@ def run(base_url):
     print(f"{Fore.CYAN}[*] Checking for information disclosure...{Style.RESET_ALL}")
     findings = []
 
-    for fn, args in [
-        (check_path_disclosure,        (base_url,)),
-        (check_wpjson_private_posts,   (base_url,)),
-        (check_comment_email_harvest,  (base_url,)),
-        (check_yoast_sitemap_leak,     (base_url,)),
-        (check_mu_plugins,             (base_url,)),
-        (check_wp_json_full_dump,      (base_url,)),
-    ]:
-        results = fn(*args)
-        for f in results:
+    # User-sitemap and wp-json index checks now live in wp_enum.py, and the
+    # mu-plugins listing check in misconfig.py, so nothing is reported twice.
+    for fn in (check_path_disclosure, check_wpjson_private_posts, check_rest_email_exposure):
+        for f in fn(base_url):
             findings.append(f)
             print(f"  {badge(f['severity'])} {f['title']}")
 

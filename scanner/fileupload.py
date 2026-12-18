@@ -1,216 +1,165 @@
 # File upload vulnerability module.
 #
-# Phase 1 — Discovery: find upload endpoints via HTML crawl and path probing.
-# Phase 2 — Bypass: attempt real bypass techniques against discovered endpoints.
+# Phase 1 — Discovery: upload forms found by the crawler (with their real
+#           action URL and field name) plus a short list of common endpoints.
+# Phase 2 — Bypass (active only): submit a harmless PHP stub using a few
+#           classic filter-evasion tricks and see what the server did with it.
 #
-# We flag findings only on strong positive evidence. Auth redirects and login
-# pages are explicitly rejected to prevent false positives.
+# A bypass is only reported when the server's response refers to OUR file
+# (the probe marker appears in it). When the response gives us a URL for
+# the stored file we fetch it once and grade the result:
+#
+#   stub executed        Critical / Confirmed   (response body is the stub's output)
+#   stub served as text  High     / Confirmed   (stored with a script extension, PHP not run here)
+#   stored as *.php      High     / Firm        (could not retrieve it to check)
+#
+# A JPEG-with-PHP-inside that is stored as .jpg is NOT a finding: it will
+# never be executed by its name alone.
+#
+# The stub prints a fixed string and nothing else. Uploaded probe files are
+# listed in the evidence so they can be removed after the engagement.
 
 import re
-import requests
+import secrets
+from urllib.parse import urljoin, urlparse
 
 from colorama import Fore, Style
 
-from utils.http import get, VERIFY_SSL
-from utils.severity import finding, badge, CRITICAL, HIGH, MEDIUM, LOW
+from utils.baseline import looks_like_login
+from utils.http import get, post
+from utils.severity import finding, badge, CRITICAL, HIGH, INFO, CONFIRMED, FIRM
 
 
 UPLOAD_ENDPOINTS = [
-    "/upload",
-    "/uploads",
-    "/file/upload",
-    "/files/upload",
-    "/api/upload",
-    "/api/v1/upload",
-    "/api/v2/upload",
-    "/media/upload",
-    "/image/upload",
-    "/images/upload",
-    "/attachment/upload",
-    "/attachments",
-    "/document/upload",
-    "/documents/upload",
-    "/import",
-    "/admin/upload",
-    "/admin/media",
-    "/wp-admin/async-upload.php",
-    "/wp-json/wp/v2/media",
-    "/filemanager/upload",
-    "/assets/upload",
-    "/storage/upload",
-    "/user/avatar",
-    "/profile/avatar",
-    "/profile/photo",
-    "/account/avatar",
+    "/upload", "/upload.php", "/file/upload", "/files/upload",
+    "/api/upload", "/api/v1/upload", "/api/v2/upload",
+    "/media/upload", "/image/upload", "/images/upload",
+    "/attachment/upload", "/document/upload", "/documents/upload",
+    "/admin/upload", "/filemanager/upload", "/assets/upload", "/storage/upload",
+    "/user/avatar", "/profile/avatar", "/profile/photo", "/account/avatar",
 ]
 
-UPLOAD_FORM_PATTERNS = [
-    re.compile(r'<input[^>]+type=["\']file["\']', re.I),
-    re.compile(r'enctype=["\']multipart/form-data["\']', re.I),
-    re.compile(r'<form[^>]+upload', re.I),
-]
-
-# Stub content — not functional code, just enough to test if the server
-# stores the file by extension rather than validating the content.
-PHP_STUB   = b"<?php /* LOTR-SCANNER-PROBE */ echo 'LOTR'; ?>"
-JPEG_MAGIC = b"\xff\xd8\xff\xe0"
-
-# Shared MIME type used across every bypass attempt below — kept as a
-# single constant rather than repeated per call.
-MIME_JPEG = "image/jpeg"
-
-# Marker embedded in every probe filename so we can find it again in a
-# response without a backtracking-prone regex (see _find_probe_reference).
+PHP_OUTPUT  = "LOTR-UPLOAD-PROBE-OK"
+PHP_STUB    = f"<?php /* LOTR-SCANNER-PROBE */ echo '{PHP_OUTPUT}'; ?>".encode()
+JPEG_MAGIC  = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"
+MIME_JPEG   = "image/jpeg"
 PROBE_MARKER = "lotr_probe"
 
 
-def _discover_via_crawl(base_url, html):
-    for pattern in UPLOAD_FORM_PATTERNS:
-        if pattern.search(html):
-            return [base_url]
-    return []
-
-
-def _discover_via_probe(base_url):
-    """
-    Probe known upload paths. Only treat 200, 401, and 405 as hits.
-    403 means the endpoint exists but is blocked — no point attempting bypass.
-    """
-    found = []
-    for path in UPLOAD_ENDPOINTS:
-        url  = base_url.rstrip("/") + path
-        resp = get(url)
-        if not resp:
+def _discover_forms(surface):
+    """Upload forms from the crawl: POST forms containing an <input type=file>."""
+    targets = []
+    for f in (surface or {}).get("forms", []):
+        if not f.get("has_file"):
             continue
-        if resp.status_code in (200, 401, 405):
-            found.append(url)
-            print(f"{Fore.YELLOW}    [i] Upload endpoint found: {url} (HTTP {resp.status_code}){Style.RESET_ALL}")
-    return found
+        field = next((i["name"] for i in f["inputs"] if i["type"] == "file"), "file")
+        extra = {i["name"]: i["value"] for i in f["inputs"]
+                 if i["type"] not in ("file", "submit", "button", "image", "reset")}
+        targets.append({"url": f["action"], "field": field, "extra": extra, "source": f"form on {f['page']}"})
+    return targets
 
 
-def _post_file(endpoint, filename, content, mime_type, cookie=None):
-    """Send a multipart file upload request."""
-    headers = {"Cookie": cookie} if cookie else {}
-    files   = {"file": (filename, content, mime_type)}
-    try:
-        return requests.post(
-            endpoint,
-            files   = files,
-            headers = headers,
-            timeout = 10,
-            verify  = VERIFY_SSL,
-        )
-    except Exception:
+def _discover_endpoints(base_url, baseline):
+    """
+    Probe well-known upload paths. A hit is a path that exists (200, or 401 /
+    405 "wrong method") and is not this server's generic not-found page.
+    """
+    targets = []
+    for path in UPLOAD_ENDPOINTS:
+        url  = base_url + path
+        resp = get(url)
+        if resp is None:
+            continue
+        if resp.status_code not in (200, 401, 405):
+            continue
+        if baseline is not None and baseline.is_not_found(resp, path):
+            continue
+        if resp.status_code == 200 and looks_like_login(resp):
+            continue
+        targets.append({"url": url, "field": "file", "extra": {}, "source": f"path probe (HTTP {resp.status_code})"})
+        print(f"{Fore.YELLOW}    [i] Possible upload endpoint: {url} (HTTP {resp.status_code}){Style.RESET_ALL}")
+    return targets
+
+
+def _techniques(tag):
+    name = f"{PROBE_MARKER}_{tag}"
+    return [
+        ("PHP file with image Content-Type", f"{name}.php",         PHP_STUB,                      True),
+        ("Double extension (.php.jpg)",      f"{name}.php.jpg",     PHP_STUB,                      False),
+        ("Null byte in filename",            f"{name}.php\x00.jpg", PHP_STUB,                      True),
+        ("JPEG header + PHP body as .php",   f"{name}_p.php",       JPEG_MAGIC + b"\n" + PHP_STUB, True),
+    ]
+
+
+def _stored_reference(resp, tag):
+    """Find a reference to our uploaded file in the response. Returns the path/URL string or None."""
+    if resp is None or resp.status_code not in (200, 201):
         return None
+    if looks_like_login(resp):
+        return None
+    # Quoted URL/path values first (JSON fields, src/href attributes), then bare filenames.
+    m = re.search(rf'["\'(]([^"\'()\s<>]*{PROBE_MARKER}_{tag}[\w.\-]*)', resp.text)
+    if m:
+        return m.group(1).replace("\\/", "/")
+    m = re.search(rf'{PROBE_MARKER}_{tag}[\w.\-]*', resp.text)
+    return m.group(0) if m else None
 
 
-def _attempt_mime_bypass(endpoint, cookie=None):
-    # Send a PHP file disguised as an image — the most common bypass.
-    return _post_file(endpoint, f"{PROBE_MARKER}.php", PHP_STUB, MIME_JPEG, cookie)
-
-
-def _attempt_double_extension(endpoint, cookie=None):
-    # Servers that strip only the last extension may store this as .php.
-    return _post_file(endpoint, f"{PROBE_MARKER}.php.jpg", PHP_STUB, MIME_JPEG, cookie)
-
-
-def _attempt_null_byte(endpoint, cookie=None):
-    # Null byte truncates the filename on older PHP/server combinations.
-    return _post_file(endpoint, f"{PROBE_MARKER}.php\x00.jpg", PHP_STUB, MIME_JPEG, cookie)
-
-
-def _attempt_polyglot(endpoint, cookie=None):
-    # Valid JPEG header prepended to PHP — passes image validation, executes as PHP.
-    polyglot = JPEG_MAGIC + b"\n" + PHP_STUB
-    return _post_file(endpoint, f"{PROBE_MARKER}.jpg", polyglot, MIME_JPEG, cookie)
-
-
-def _find_probe_reference(text):
+def _grade(endpoint_url, stored):
     """
-    Look for our probe marker reflected back in the response body,
-    e.g. inside a src="..." attribute pointing at the stored file.
-
-    Written as a bounded single-quantifier match rather than two adjacent
-    unbounded character classes either side of the marker, which avoids
-    the super-linear backtracking risk that pattern would otherwise carry.
+    Work out what the server did with the file.
+    Returns (severity, confidence, verdict) or None if this is not a finding.
     """
-    match = re.search(rf'{PROBE_MARKER}[\w.\-]*', text)
-    return match.group(0) if match else None
+    stored_name = stored.split("?")[0]
+    is_script   = bool(re.search(r"\.(php\d?|phtml|phar)$", stored_name, re.I))
+
+    if "/" in stored or stored.startswith("http"):
+        file_url = urljoin(endpoint_url, stored)
+        if urlparse(file_url).hostname == urlparse(endpoint_url).hostname:
+            resp = get(file_url)
+            if resp is not None and resp.status_code == 200:
+                body = resp.text
+                if PHP_OUTPUT in body and "<?php" not in body:
+                    return CRITICAL, CONFIRMED, f"the stub was executed by the server when requested at {file_url}"
+                if "LOTR-SCANNER-PROBE" in body and is_script:
+                    return HIGH, CONFIRMED, (f"the file is stored with a script extension and served back as "
+                                             f"plain text at {file_url} (PHP not executed in that location)")
+                if "LOTR-SCANNER-PROBE" in body:
+                    return None   # stored under a harmless extension and served as data
+
+    if is_script:
+        return HIGH, FIRM, "the server reports storing the file with a script extension (could not retrieve it to test execution)"
+
+    return None
 
 
-def _server_accepted_upload(resp):
-    """
-    Determine whether the server genuinely stored an uploaded file.
-
-    We require strong positive evidence — a file URL or path in the JSON
-    response. We explicitly reject auth redirects and login pages, which
-    caused false positives when wp-admin redirected unauthenticated requests
-    to wp-login.php and earlier logic saw a 200 with no error keywords.
-    """
-    if resp is None:
-        return False, None
-
-    # Reject auth redirects — check final URL after any redirects.
-    final_url = getattr(resp, "url", "")
-    if any(s in final_url for s in ["wp-login", "login", "signin", "auth"]):
-        return False, None
-
-    if resp.status_code not in (200, 201):
-        return False, None
-
-    body_lower = resp.text.lower()
-
-    # Reject responses that look like login or auth pages.
-    auth_signals = [
-        "user_login", "user_pass", "wp-login", "login_form",
-        "log in", "sign in", "lost your password", "enter your",
-        "please log in", "you are not allowed",
-    ]
-    if any(signal in body_lower for signal in auth_signals):
-        return False, None
-
-    # Strong positive signals — server returned file metadata in the body.
-    field_patterns = [
-        re.compile(r'"url"\s*:\s*"([^"]+)"'),
-        re.compile(r'"path"\s*:\s*"([^"]+)"'),
-        re.compile(r'"filename"\s*:\s*"([^"]+)"'),
-        re.compile(r'"file"\s*:\s*"([^"]+)"'),
-        re.compile(r'"location"\s*:\s*"([^"]+)"'),
-    ]
-
-    for pattern in field_patterns:
-        match = pattern.search(resp.text)
-        if match:
-            return True, match.group(1)
-
-    probe_ref = _find_probe_reference(resp.text)
-    if probe_ref:
-        return True, probe_ref
-
-    # No strong evidence — don't flag it.
-    return False, None
-
-
-def run(base_url, html="", cookie=None, active=False):
+def run(base_url, surface=None, cookie=None, active=False, baseline=None):
     print(f"{Fore.CYAN}[*] Checking for file upload vulnerabilities...{Style.RESET_ALL}")
     findings = []
 
-    endpoints = list(set(
-        (_discover_via_crawl(base_url, html) if html else []) +
-        _discover_via_probe(base_url)
-    ))
+    targets = _discover_forms(surface) + _discover_endpoints(base_url, baseline)
+    seen, unique = set(), []
+    for t in targets:
+        if t["url"] not in seen:
+            seen.add(t["url"])
+            unique.append(t)
+    targets = unique
 
-    if not endpoints:
+    if not targets:
         print(f"{Fore.GREEN}[+] No upload endpoints found{Style.RESET_ALL}")
         return findings
 
     findings.append(finding(
-        title       = "File Upload Endpoint(s) Discovered",
-        severity    = LOW,
-        description = f"Found {len(endpoints)} upload endpoint(s): {', '.join(endpoints[:5])}",
-        impact      = "Upload endpoints are high-risk surfaces and should be reviewed for bypass techniques.",
-        remediation = "Validate file types by magic bytes, not extension or MIME header. Store uploads outside the web root.",
-        evidence    = "\n".join(endpoints[:10]),
+        title       = "File Upload Functionality Discovered",
+        severity    = INFO,
+        confidence  = FIRM,
+        description = f"Found {len(targets)} upload form(s) / endpoint(s).",
+        impact      = "Not a vulnerability by itself. Upload handlers are high-risk attack surface and should be reviewed.",
+        remediation = (
+            "Validate uploads against an allowlist of extensions and by content, rename stored files, "
+            "and store them outside the web root or in a location where script execution is disabled."
+        ),
+        evidence    = "\n".join(f"{t['url']}  [{t['source']}, field '{t['field']}']" for t in targets[:10]),
     ))
 
     if not active:
@@ -218,48 +167,53 @@ def run(base_url, html="", cookie=None, active=False):
         return findings
 
     print(f"{Fore.CYAN}[*] Attempting upload bypass techniques...{Style.RESET_ALL}")
+    bypassed = 0
 
-    bypass_techniques = [
-        ("MIME type spoofing",  _attempt_mime_bypass),
-        ("Double extension",    _attempt_double_extension),
-        ("Null byte injection", _attempt_null_byte),
-        ("Polyglot JPEG+PHP",   _attempt_polyglot),
-    ]
+    for t in targets:
+        tag = secrets.token_hex(3)
+        for name, filename, content, _ in _techniques(tag):
+            resp = post(
+                t["url"],
+                data   = t["extra"] or None,
+                files  = {t["field"]: (filename, content, MIME_JPEG)},
+                cookie = cookie,
+            )
+            stored = _stored_reference(resp, tag)
+            if not stored:
+                continue
 
-    for endpoint in endpoints:
-        for name, fn in bypass_techniques:
-            resp           = fn(endpoint, cookie=cookie)
-            accepted, path = _server_accepted_upload(resp)
+            graded = _grade(t["url"], stored)
+            if not graded:
+                continue
 
-            if accepted:
-                evidence = f"Endpoint: {endpoint} | Technique: {name}"
-                if path:
-                    evidence += f" | File stored at: {path}"
+            severity, confidence, verdict = graded
+            bypassed += 1
+            findings.append(finding(
+                title       = f"Unrestricted File Upload: {name}",
+                severity    = severity,
+                confidence  = confidence,
+                description = (
+                    f"The upload handler at {t['url']} accepted a PHP stub disguised with '{name}', and {verdict}."
+                ),
+                impact      = (
+                    "An attacker can upload a server-side script. Where the storage location executes PHP "
+                    "this is remote code execution."
+                ),
+                remediation = (
+                    "Allowlist extensions and verify content server-side, generate the stored filename "
+                    "yourself, and disable script execution in the upload directory. "
+                    "Remove the scanner's probe file listed in the evidence."
+                ),
+                evidence    = (
+                    f"Endpoint: {t['url']}\nSubmitted filename: {filename!r}\nStored as: {stored}\n"
+                    f"CLEAN-UP: delete this probe file from the server."
+                ),
+                url         = t["url"],
+            ))
+            print(f"  {badge(severity)} Upload bypass: {name} on {t['url']}")
+            break   # one confirmed bypass per endpoint is enough
 
-                findings.append(finding(
-                    title       = f"File Upload Bypass Succeeded: {name}",
-                    severity    = CRITICAL,
-                    description = (
-                        f"The upload endpoint at {endpoint} accepted a PHP stub "
-                        f"using '{name}'. The server returned file metadata confirming "
-                        f"storage. No code was executed — this confirms the bypass only."
-                    ),
-                    impact      = (
-                        "An attacker can upload a PHP webshell and achieve RCE if the "
-                        "file is served by PHP. This is a Critical severity finding."
-                    ),
-                    remediation = (
-                        "Validate uploads by magic bytes, not Content-Type or extension. "
-                        "Use an allowlist of safe file types. Store uploads outside the "
-                        "web root or in a directory with PHP execution disabled."
-                    ),
-                    evidence    = evidence,
-                ))
-
-                print(f"  {badge('Critical')} Upload bypass confirmed: {name} on {endpoint}")
-                break  # One confirmed bypass per endpoint is enough.
-
-    if len(findings) == 1:
+    if not bypassed:
         print(f"{Fore.GREEN}[+] Upload endpoints found but no bypasses succeeded{Style.RESET_ALL}")
 
     return findings

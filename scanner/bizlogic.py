@@ -1,120 +1,99 @@
 """
-Business logic checks: file upload endpoints, wp-cron external trigger,
-password reset weaknesses, open registration.
-Mix of passive and active — some checks fire always, others need --active.
+Business logic checks: wp-cron exposure and username enumeration through
+the login and password-reset forms.
+
+Exposed-file checks (git, backups, upload listings) moved to misconfig.py
+so each issue is reported once.
 """
 
 import re
+
 from colorama import Fore, Style
+
 from utils.http import get, post
-from utils.severity import finding, badge, HIGH, MEDIUM, LOW, INFO
+from utils.severity import finding, badge, LOW, INFO, CONFIRMED, FIRM
+
+PROBE_USER = "lotr_no_such_user_xq7"
 
 
 def check_wpcron_external_trigger(base_url):
     """
-    wp-cron.php responding to external GET requests is the default
-    behaviour on nearly every WordPress install — it's how WP-Cron works
-    unless DISABLE_WP_CRON is explicitly set. Reported as Info rather than
-    a real misconfiguration; only worth escalating if there's evidence of
-    actual abuse (e.g. resource exhaustion under repeated triggering).
+    wp-cron.php responding to external requests is the default on nearly
+    every WordPress install. Info only.
     """
     findings = []
-    url = f"{base_url.rstrip('/')}/wp-cron.php"
+    url  = f"{base_url}/wp-cron.php"
     resp = get(url)
-    if resp and resp.status_code == 200:
+    # A working wp-cron.php returns 200 with an empty body.
+    if resp is not None and resp.status_code == 200 and len(resp.text.strip()) == 0:
         findings.append(finding(
-            title="wp-cron.php Externally Accessible (Default Behaviour)",
-            severity=INFO,
-            description="wp-cron.php responds to external requests, which is standard WordPress behaviour unless DISABLE_WP_CRON is set.",
-            impact="Low — theoretical resource exhaustion via repeated triggering, but requires significant automated abuse to matter in practice.",
-            remediation="Optional hardening: set DISABLE_WP_CRON in wp-config.php and use a real system cron job instead.",
-            evidence=f"wp-cron.php returned HTTP {resp.status_code}",
+            title       = "wp-cron.php Externally Accessible (Default Behaviour)",
+            severity    = INFO,
+            confidence  = FIRM,
+            description = "wp-cron.php responds to external requests, which is standard unless DISABLE_WP_CRON is set.",
+            impact      = "Low: repeated triggering can add load on sites with heavy scheduled tasks.",
+            remediation = "Optional hardening: set DISABLE_WP_CRON and run wp-cron from a system cron job.",
+            evidence    = "HTTP 200 with empty body",
+            url         = url,
         ))
     return findings
 
 
-def check_password_reset(base_url):
-    findings = []
-    url = f"{base_url.rstrip('/')}/wp-login.php?action=lostpassword"
-    resp = get(url)
-    if resp and resp.status_code == 200:
-        if "user_login" in resp.text or "email" in resp.text.lower():
-            findings.append(finding(
-                title="Password Reset Page Publicly Accessible",
-                severity=INFO,
-                description="The WordPress password reset page is publicly accessible.",
-                impact="Can be used to enumerate valid usernames — WordPress historically returns different messages for valid vs invalid usernames on the reset form.",
-                remediation="Customise password reset error messages to be generic regardless of whether the account exists.",
-                evidence=f"Reset form accessible at {url}",
-            ))
+def check_reset_enumeration(base_url):
+    """
+    Submit the lost-password form for a user that does not exist. If
+    WordPress answers with its "no account with that username" error, the
+    form confirms which usernames are valid.
 
-        if re.search(r"No account found", resp.text, re.I) or re.search(r"There is no user", resp.text, re.I):
-            findings.append(finding(
-                title="Username Enumeration via Password Reset Form",
-                severity=MEDIUM,
-                description="The password reset form returns different responses for valid and invalid usernames.",
-                impact="An attacker can confirm whether a username exists by submitting it to the reset form and observing the response.",
-                remediation="Return a consistent message regardless of whether the account exists: 'If an account with that email exists, a reset link has been sent.'",
-                evidence="Different response for invalid username on reset form",
-            ))
+    Active: it submits a form. No e-mail is sent because the user does not
+    exist. (The earlier version looked for the error text on the empty form
+    without submitting anything, so it could never fire.)
+    """
+    findings = []
+    url  = f"{base_url}/wp-login.php?action=lostpassword"
+    form = get(url)
+    if form is None or form.status_code != 200 or "user_login" not in form.text:
+        return findings
+
+    resp = post(url, data={"user_login": PROBE_USER, "redirect_to": "", "wp-submit": "Get New Password"},
+                allow_redirects=False)
+    if resp is None or resp.status_code != 200:
+        return findings
+
+    if re.search(r"There is no account with that username or email address|Invalid username or email|"
+                 r"no user registered with that", resp.text, re.I):
+        findings.append(finding(
+            title       = "Username Enumeration via Password Reset Form",
+            severity    = LOW,
+            confidence  = CONFIRMED,
+            description = "The lost-password form states explicitly when a username or e-mail address does not exist.",
+            impact      = "An attacker can test which usernames and e-mail addresses have accounts on the site.",
+            remediation = "Return one generic message for every submission, e.g. 'If an account exists, a reset link has been sent.'",
+            evidence    = f"Submitting '{PROBE_USER}' returned an account-not-found error",
+            url         = url,
+        ))
     return findings
 
 
-def check_uploads_listing(base_url):
+def check_login_enumeration(base_url):
+    """wp-login.php tells you whether the username or the password was wrong, unless that message is filtered."""
     findings = []
-    url = f"{base_url.rstrip('/')}/wp-content/uploads/"
-    resp = get(url)
-    if resp and resp.status_code == 200:
-        if "Index of" in resp.text or "<a href=" in resp.text:
-            findings.append(finding(
-                title="wp-content/uploads Directory Listing Enabled",
-                severity=MEDIUM,
-                description="The uploads directory is publicly listable, exposing all uploaded files.",
-                impact="Reveals all uploaded media files including documents, PDFs, and potentially sensitive files uploaded by mistake. May expose internal documents.",
-                remediation="Add 'Options -Indexes' to .htaccess in the uploads directory, or configure Nginx to disable autoindex.",
-                evidence=f"Directory listing at /wp-content/uploads/",
-            ))
-    return findings
-
-
-def check_git_exposure(base_url):
-    findings = []
-    paths = ["/.git/config", "/.git/HEAD", "/.svn/entries", "/.hg/store/fncache"]
-    for path in paths:
-        resp = get(base_url.rstrip("/") + path)
-        if resp and resp.status_code == 200 and len(resp.text) > 20:
-            vcs = path.split("/")[1].lstrip(".")
-            findings.append(finding(
-                title=f"Version Control Directory Exposed: {path}",
-                severity=HIGH,
-                description=f"The {path} file is publicly accessible, exposing version control metadata.",
-                impact="An attacker can reconstruct the full source code including wp-config.php, revealing database credentials, API keys, and secret keys.",
-                remediation=f"Block access to .{vcs} directories via .htaccess or server config. Ensure VCS directories are never deployed to production.",
-                evidence=f"HTTP {resp.status_code} at {path} — {resp.text[:80]}",
-            ))
-    return findings
-
-
-def check_backup_archives(base_url):
-    findings = []
-    domain = base_url.rstrip("/").split("/")[-1].replace(".", "_").replace("-", "_")
-    paths = [
-        "/backup.zip", "/backup.tar.gz", "/site.zip", "/wordpress.zip",
-        f"/{domain}.zip", "/wp-content/backup.zip",
-        "/wp-content/backups/", "/wp-backup.zip",
-        "/.htaccess.bak", "/web.config.bak",
-    ]
-    for path in paths:
-        resp = get(base_url.rstrip("/") + path)
-        if resp and resp.status_code == 200 and len(resp.content) > 100:
-            findings.append(finding(
-                title=f"Backup Archive Exposed: {path}",
-                severity=HIGH,
-                description=f"A backup file was found at {path}.",
-                impact="Backup archives typically contain the full WordPress installation including wp-config.php with database credentials.",
-                remediation="Remove backup files from the web root immediately. Store backups outside the public document root or in a password-protected location.",
-                evidence=f"HTTP {resp.status_code} at {path} ({len(resp.content)} bytes)",
-            ))
+    url  = f"{base_url}/wp-login.php"
+    resp = post(url, data={"log": PROBE_USER, "pwd": "x", "wp-submit": "Log In", "testcookie": "1"},
+                headers={"Cookie": "wordpress_test_cookie=WP%20Cookie%20check"}, allow_redirects=False)
+    if resp is None or resp.status_code != 200:
+        return findings
+    if re.search(r"is not registered on this site|Unknown username|Invalid username", resp.text, re.I):
+        findings.append(finding(
+            title       = "Username Enumeration via Login Error Message",
+            severity    = LOW,
+            confidence  = CONFIRMED,
+            description = "The login form reports that a username is not registered, rather than a generic failure.",
+            impact      = "Valid usernames can be confirmed one at a time through the login form.",
+            remediation = "Filter login_errors to return one generic message for all failures.",
+            evidence    = f"Login as '{PROBE_USER}' returned a username-specific error",
+            url         = url,
+        ))
     return findings
 
 
@@ -122,15 +101,12 @@ def run(base_url, active=False):
     print(f"{Fore.CYAN}[*] Running business logic checks...{Style.RESET_ALL}")
     findings = []
 
-    for fn, args in [
-        (check_wpcron_external_trigger, (base_url,)),
-        (check_uploads_listing,         (base_url,)),
-        (check_git_exposure,            (base_url,)),
-        (check_backup_archives,         (base_url,)),
-        (check_password_reset,          (base_url,)),
-    ]:
-        results = fn(*args)
-        for f in results:
+    checks = [(check_wpcron_external_trigger, (base_url,))]
+    if active:
+        checks += [(check_reset_enumeration, (base_url,)), (check_login_enumeration, (base_url,))]
+
+    for fn, args in checks:
+        for f in fn(*args):
             findings.append(f)
             print(f"  {badge(f['severity'])} {f['title']}")
 

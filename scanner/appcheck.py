@@ -1,113 +1,80 @@
 """
-Application-level checks: WP_DEBUG, open registration, info-leaking feeds,
-oembed/sitemap disclosure, and open redirects.
+Application-level checks: PHP error leakage, open registration, and
+author disclosure in feeds.
 """
 
 import re
+
 from colorama import Fore, Style
+
 from utils.http import get
-from utils.severity import finding, badge, HIGH, MEDIUM, LOW, INFO
+from utils.severity import finding, badge, MEDIUM, LOW, FIRM, CONFIRMED
+
+# PHP's own error format: "<b>Warning</b>: message in <b>/path/file.php</b> on line <b>12</b>"
+# (or the plain-text equivalent). Requiring the "in <file> on line <n>" tail keeps
+# ordinary page text that happens to say "Warning:" from matching.
+PHP_ERROR = re.compile(
+    r"(?:<b>)?(Fatal error|Parse error|Warning|Notice|Deprecated)(?:</b>)?:\s.{0,300}?\sin\s(?:<b>)?"
+    r"([A-Za-z]:\\[^<\n]{3,200}|/[^<\n]{3,200}?\.php)(?:</b>)?\son line\s(?:<b>)?\d+",
+    re.S,
+)
 
 
 def check_debug_mode(base_url, html):
     findings = []
-    debug_patterns = [
-        r"<b>Fatal error</b>",
-        r"<b>Warning</b>:",
-        r"<b>Notice</b>:",
-        r"Stack trace:",
-        r"wp-content/debug\.log",
-        r"define\('WP_DEBUG',\s*true\)",
-    ]
-    for pattern in debug_patterns:
-        if re.search(pattern, html, re.I):
-            findings.append(finding(
-                title="WordPress Debug Mode Enabled / PHP Errors Exposed",
-                severity=HIGH,
-                description="PHP errors, warnings, or debug output are visible in page source.",
-                impact="Exposes server paths, database structure, and code logic to attackers.",
-                remediation="Set WP_DEBUG to false in wp-config.php. Never enable debug mode on production.",
-                evidence=re.search(pattern, html, re.I).group(0)[:120],
-            ))
-            break
+    m = PHP_ERROR.search(html or "")
+    if m:
+        findings.append(finding(
+            title       = "PHP Errors Displayed to Visitors",
+            severity    = MEDIUM,
+            confidence  = CONFIRMED,
+            description = f"A PHP {m.group(1).lower()} with a full file path is printed in the page source.",
+            impact      = "Reveals server paths, plugin/theme internals and sometimes query fragments. Indicates WP_DEBUG_DISPLAY or display_errors is on in production.",
+            remediation = "Set WP_DEBUG_DISPLAY to false (and display_errors = Off). Log errors to a file outside the web root instead.",
+            evidence    = re.sub(r"<[^>]+>", "", m.group(0))[:200],
+            url         = base_url + "/",
+        ))
     return findings
 
 
 def check_open_registration(base_url):
     findings = []
-    url = f"{base_url.rstrip('/')}/wp-login.php?action=register"
+    url  = f"{base_url}/wp-login.php?action=register"
     resp = get(url)
-    if resp and resp.status_code == 200 and "user_login" in resp.text and "user_email" in resp.text:
+    if resp is not None and resp.status_code == 200 and "user_login" in resp.text and "user_email" in resp.text:
         findings.append(finding(
-            title="Open User Registration Enabled",
-            severity=MEDIUM,
-            description="WordPress user registration is publicly accessible at /wp-login.php?action=register.",
-            impact="Anyone can create an account. If subscriber role has excessive permissions or a vulnerable plugin grants elevated access, this becomes a foothold.",
-            remediation='Disable "Anyone can register" in Settings > General, unless explicitly required.',
-            evidence=f"Registration page responded with HTTP 200",
+            title       = "Open User Registration Enabled",
+            severity    = LOW,
+            confidence  = CONFIRMED,
+            description = "Anyone can create an account at /wp-login.php?action=register.",
+            impact      = "Gives an attacker an authenticated foothold. Many plugin vulnerabilities require only a subscriber-level account.",
+            remediation = 'Disable "Anyone can register" in Settings > General unless it is required, and confirm the default role is Subscriber.',
+            evidence    = "Registration form returned (user_login and user_email fields present)",
+            url         = url,
         ))
     return findings
 
 
 def check_feed_disclosure(base_url):
     findings = []
-    feeds = ["/feed/", "/?feed=rss2", "/?feed=atom"]
-    for path in feeds:
-        url = base_url.rstrip("/") + path
+    for path in ["/feed/", "/?feed=rss2"]:
+        url  = base_url + path
         resp = get(url)
-        if resp and resp.status_code == 200 and ("<rss" in resp.text or "<feed" in resp.text):
-            # Check if author info leaks
-            if "<author>" in resp.text or "<dc:creator>" in resp.text:
-                findings.append(finding(
-                    title="RSS/Atom Feed Discloses Author Usernames",
-                    severity=LOW,
-                    description=f"The feed at {path} includes author display names or usernames.",
-                    impact="Username enumeration via feed. Combined with xmlrpc or login brute-force, reduces attack complexity.",
-                    remediation="Use a plugin to anonymise feed author data, or restrict feed access if not needed.",
-                    evidence=f"Feed accessible at: {url}",
-                ))
-            break
-    return findings
-
-
-def check_oembed_disclosure(base_url):
-    findings = []
-    url = f"{base_url.rstrip('/')}/?oembed=1&url={base_url}&format=json"
-    resp = get(url)
-    if resp and resp.status_code == 200:
-        try:
-            data = resp.json()
-            author = data.get("author_name") or data.get("author_url")
-            if author:
-                findings.append(finding(
-                    title="oEmbed Endpoint Discloses Author Information",
-                    severity=LOW,
-                    description="The WordPress oEmbed endpoint returns author names or URLs.",
-                    impact="Contributes to user enumeration. Low impact alone, part of a wider recon chain.",
-                    remediation="Disable oEmbed if not needed, or filter the author fields from the response.",
-                    evidence=f"author_name: {data.get('author_name')} | author_url: {data.get('author_url')}",
-                ))
-        except ValueError:
-            pass
-    return findings
-
-
-def check_sitemap(base_url):
-    findings = []
-    paths = ["/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml"]
-    for path in paths:
-        url = base_url.rstrip("/") + path
-        resp = get(url)
-        if resp and resp.status_code == 200 and "<urlset" in resp.text or (resp and "<sitemapindex" in resp.text):
+        if resp is None or resp.status_code != 200 or "<rss" not in resp.text:
+            continue
+        creators = list(dict.fromkeys(re.findall(r"<dc:creator>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</dc:creator>", resp.text)))
+        if creators:
             findings.append(finding(
-                title="XML Sitemap Publicly Accessible",
-                severity=INFO,
-                description=f"An XML sitemap was found at {path}.",
-                impact="Enumerates all public URLs, posts, categories, and pages. Useful for attacker reconnaissance.",
-                remediation="Restrict sitemap access if the site is not intended to be indexed, or review what the sitemap exposes.",
-                evidence=f"Sitemap found: {url}",
+                title       = "RSS Feed Discloses Author Names",
+                severity    = LOW,
+                confidence  = FIRM,
+                description = f"The feed at {path} names the author of each post.",
+                impact      = "Display names are often identical or close to login names, which helps username guessing.",
+                remediation = "Set a display name that differs from the login name for every author, or filter the_author in feeds.",
+                evidence    = f"{len(creators)} distinct author name(s) in feed, e.g. {creators[0][:40]}",
+                url         = url,
             ))
-            break
+        break
     return findings
 
 
@@ -115,17 +82,15 @@ def run(base_url, html, active=False):
     print(f"{Fore.CYAN}[*] Running application-level checks...{Style.RESET_ALL}")
     findings = []
 
-    # Note: open redirect is checked in injection.py, not here — avoids
-    # reporting the same finding twice under two different sections.
+    # Not reported any more: "XML sitemap publicly accessible" and "oEmbed
+    # discloses author". A public sitemap is the point of a sitemap, and the
+    # oEmbed author is now folded into user enumeration (wp_enum.py).
     for check_fn, args in [
         (check_debug_mode,        (base_url, html)),
         (check_open_registration, (base_url,)),
         (check_feed_disclosure,   (base_url,)),
-        (check_oembed_disclosure, (base_url,)),
-        (check_sitemap,           (base_url,)),
     ]:
-        results = check_fn(*args)
-        for f in results:
+        for f in check_fn(*args):
             findings.append(f)
             print(f"  {badge(f['severity'])} {f['title']}")
 
