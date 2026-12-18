@@ -40,6 +40,20 @@ ACCEPT_LANG = [
 
 COVER_PATHS = ["/", "/about/", "/contact/", "/blog/", "/?p=1", "/sample-page/"]
 
+# Only advertise brotli if we can actually decode it. requests decodes
+# "br" responses only when the brotli (or brotlicffi) package is installed;
+# without it every body arrives as compressed bytes and every body-based
+# check in the scanner quietly matches nothing.
+try:
+    import brotli  # noqa: F401
+    _ACCEPT_ENCODING = "gzip, deflate, br"
+except ImportError:
+    try:
+        import brotlicffi  # noqa: F401
+        _ACCEPT_ENCODING = "gzip, deflate, br"
+    except ImportError:
+        _ACCEPT_ENCODING = "gzip, deflate"
+
 
 def enable():
     global STEALTH_MODE
@@ -60,7 +74,7 @@ def random_headers():
         "User-Agent"               : random_ua(),
         "Accept"                   : _rng.choice(ACCEPT_HEADERS),
         "Accept-Language"          : _rng.choice(ACCEPT_LANG),
-        "Accept-Encoding"          : "gzip, deflate, br",
+        "Accept-Encoding"          : _ACCEPT_ENCODING,
         "Connection"               : "keep-alive",
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest"           : "document",
@@ -87,8 +101,5 @@ def cover_request(base_url):
     if not WAF_EVASION_MODE:
         return
     from utils.http import get
-    try:
-        get(base_url.rstrip("/") + _rng.choice(COVER_PATHS), timeout=5)
-    except Exception:
-        pass
+    get(base_url.rstrip("/") + _rng.choice(COVER_PATHS), timeout=5)
     time.sleep(_rng.uniform(1.0, 3.0))

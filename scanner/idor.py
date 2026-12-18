@@ -1,189 +1,161 @@
-# IDOR detection module.
+# IDOR detection module (active).
 #
-# Tests for Insecure Direct Object Reference vulnerabilities by manipulating
-# ID parameters in URLs and looking for responses that indicate unauthorised
-# access to other objects.
+# IDOR is an authorisation bug: user A can reach an object that belongs to
+# user B. It cannot be detected by noticing that ?id=1 and ?id=2 return
+# different pages, that is just what public content does, and it is what
+# the first version of this module reported as High on every blog and shop.
 #
-# We cover three ID types:
-#   - Numeric: id=1 -> id=2, id=100 -> id=99, id=101
-#   - UUID: substitute a known UUID pattern with a crafted one
-#   - Common param names: user_id, account_id, order_id, etc.
+# What we do instead:
 #
-# This module works best when you provide a session cookie via --cookie,
-# because IDOR is about cross-account access. Without auth, we can still
-# detect unauthenticated access to objects that should be protected.
+#   1. Only test objects that are actually protected: the URL must return
+#      something different with the session cookie than without it.
+#   2. With one account (--cookie): step the ID and see whether a different
+#      protected object comes back. Reported as Tentative, because we can't
+#      know who owns the neighbouring object.
+#   3. With two accounts (--cookie and --cookie2): request account 1's
+#      object using account 2's session. If account 2 gets account 1's
+#      object, that is a direct observation of broken access control.
+#
+# Without --cookie this module only runs the unauthenticated JSON check.
 
+import json
 import re
 import uuid
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse
 
 from colorama import Fore, Style
 
+from utils import redact
+from utils.baseline import similarity, looks_like_login
 from utils.http import get
-from utils.severity import finding, badge, HIGH, MEDIUM, LOW
+from utils.params import get_param, set_param
+from utils.severity import finding, badge, HIGH, MEDIUM, FIRM, TENTATIVE
 
 
 # Parameters that almost certainly reference objects by ID.
 ID_PARAM_NAMES = [
-    "id", "user_id", "account_id", "order_id", "invoice_id", "doc_id",
+    "id", "user_id", "userid", "account_id", "order_id", "invoice_id", "doc_id",
     "document_id", "file_id", "post_id", "comment_id", "message_id",
     "ticket_id", "customer_id", "product_id", "report_id", "record_id",
-    "uid", "pid", "oid", "aid", "cid", "tid", "rid",
+    "uid", "pid", "oid", "aid", "cid", "tid", "rid", "order", "invoice", "user", "account",
 ]
 
-UUID_PATTERN = re.compile(
-    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-    re.I,
-)
+UUID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+SAME_OBJECT      = 0.90   # responses this similar are treated as the same object
+SAME_AS_UNAUTH   = 0.90   # responses this similar to the logged-out view are "access denied"
 
 
-def _extract_params(url):
-    parsed = urlparse(url)
-    params = parse_qs(parsed.query, keep_blank_values=True)
-    return parsed, params
+def _candidates(value):
+    if re.fullmatch(r"\d+", value):
+        num = int(value)
+        out = [num + 1, num - 1, 1, 2]
+        return [str(c) for c in dict.fromkeys(out) if c >= 1 and c != num]
+    if UUID_PATTERN.match(value):
+        return ["00000000-0000-0000-0000-000000000001", str(uuid.uuid4())]
+    return ["1", "2"]
 
 
-def _rebuild_url(parsed, params, name, value):
-    fuzzed          = dict(params)
-    fuzzed[name]    = [str(value)]
-    return urlunparse(parsed._replace(query=urlencode(fuzzed, doseq=True)))
-
-
-def _looks_like_different_object(original_resp, fuzzed_resp):
-    """
-    Heuristic: did we get a substantively different response?
-
-    If both responses are 200 and the content differs meaningfully, that
-    suggests we accessed a different object — potential IDOR.
-    If the fuzzed response is 403 or 401, the access control is working.
-    If the fuzzed response is 404 or identical to the original, not an IDOR.
-    """
-    if fuzzed_resp.status_code in (401, 403):
-        return False  # Access control is doing its job
-
-    if fuzzed_resp.status_code == 404:
-        return False  # Object doesn't exist
-
-    if original_resp.status_code != 200 or fuzzed_resp.status_code != 200:
-        return False
-
-    # Significant content change suggests different object was returned
-    orig_len  = len(original_resp.text)
-    fuzz_len  = len(fuzzed_resp.text)
-    diff_ratio = abs(orig_len - fuzz_len) / max(orig_len, 1)
-
-    # If content is meaningfully different (>5% size change) and non-trivial
-    if diff_ratio > 0.05 and fuzz_len > 100:
+def _is_denied(resp, unauth_resp, not_found=None):
+    """Did the server refuse, or hand back the same thing a logged-out visitor sees?"""
+    if resp is None or resp.status_code != 200:
         return True
-
+    if looks_like_login(resp):
+        return True
+    if not_found is not None and not_found(resp):
+        return True
+    if unauth_resp is not None and similarity(resp.text, unauth_resp.text) >= SAME_AS_UNAUTH:
+        return True
     return False
 
 
-def _test_numeric_id(target_url, param_name, original_value, cookie=None):
-    """
-    Increment and decrement a numeric ID to probe for IDOR.
+def _test_point(url, param, cookie, cookie2=None, not_found=None):
+    findings = []
+    value    = get_param(url, param)
+    path     = urlparse(url).path
 
-    We try +1, -1, and a few common low IDs (1, 2, 3) which often belong
-    to admin or seed accounts created during setup.
-    """
-    findings     = []
-    parsed, params = _extract_params(target_url)
+    authed = get(url, cookie=cookie)
+    unauth = get(url)
 
-    try:
-        num = int(original_value)
-    except ValueError:
+    if authed is None or authed.status_code != 200:
         return findings
 
-    candidates = set()
-    candidates.add(num + 1)
-    candidates.add(num - 1) if num > 1 else None
-    candidates.update([1, 2, 3])
-    candidates.discard(num)  # Don't test the original value
-
-    original_resp = get(target_url, cookie=cookie)
-    if original_resp is None:
+    # Public object: same content with or without a session. Nothing to protect.
+    if unauth is not None and unauth.status_code == 200 and \
+            similarity(authed.text, unauth.text) >= SAME_AS_UNAUTH and not looks_like_login(authed):
         return findings
 
-    for candidate_id in sorted(candidates):
-        if candidate_id < 1:
-            continue
-
-        fuzzed_url  = _rebuild_url(parsed, params, param_name, candidate_id)
-        fuzzed_resp = get(fuzzed_url, cookie=cookie)
-
-        if fuzzed_resp and _looks_like_different_object(original_resp, fuzzed_resp):
+    # Two-account test: the strongest signal we can get automatically.
+    if cookie2:
+        other = get(url, cookie=cookie2)
+        if not _is_denied(other, unauth, not_found) and similarity(other.text, authed.text) >= SAME_OBJECT:
             findings.append(finding(
-                title       = f"Potential IDOR via Numeric '{param_name}' Parameter",
+                title       = f"IDOR: Second Account Can Read First Account's Object via '{param}'",
                 severity    = HIGH,
+                confidence  = FIRM,
                 description = (
-                    f"Changing {param_name}={original_value} to {param_name}={candidate_id} "
-                    f"returned a different 200 response with substantively different content."
+                    f"{path}?{param}={value} is not available to logged-out visitors, yet the session "
+                    f"supplied with --cookie2 received essentially the same response as the owning session."
                 ),
                 impact      = (
-                    "An attacker may be able to access, modify, or delete another user's "
-                    "data by manipulating the ID parameter. This is one of the most common "
-                    "high-severity findings in web applications."
+                    "Any authenticated user can read (and possibly modify) other users' records by "
+                    "changing the identifier in the request."
                 ),
                 remediation = (
-                    "Enforce object-level authorisation on every request. Verify that the "
-                    "authenticated user owns or has permission to access the requested object "
-                    "before returning or modifying it. Never rely on IDs being hard to guess."
+                    "Enforce object-level authorisation on every request: confirm the authenticated user "
+                    "owns or is permitted to access the requested object before returning it."
                 ),
                 evidence    = (
-                    f"Original: {param_name}={original_value} ({len(original_resp.text)} bytes) | "
-                    f"Fuzzed: {param_name}={candidate_id} ({len(fuzzed_resp.text)} bytes)"
+                    f"Account 1: HTTP {authed.status_code}, {len(authed.text)} bytes\n"
+                    f"Account 2: HTTP {other.status_code}, {len(other.text)} bytes "
+                    f"(similarity {similarity(other.text, authed.text):.2f})\n"
+                    f"Logged out: HTTP {unauth.status_code if unauth is not None else 'n/a'}\n"
+                    f"Confirm manually that this object is not legitimately shared between the two accounts."
                 ),
+                url         = url,
             ))
-            break  # One confirmed hit per parameter is sufficient
+            return findings
 
-    return findings
+    # Single-account test: neighbouring identifiers.
+    for candidate in _candidates(value):
+        fuzzed_url = set_param(url, param, candidate)
+        fuzzed     = get(fuzzed_url, cookie=cookie)
 
+        if _is_denied(fuzzed, unauth, not_found):
+            continue
+        if similarity(fuzzed.text, authed.text) >= 0.995:
+            continue   # the parameter is ignored, same page came back
 
-def _test_uuid_param(target_url, param_name, original_value, cookie=None):
-    """
-    Substitute a UUID parameter with a crafted UUID.
+        # Would a logged-out visitor get this object too? Then it's public.
+        fuzzed_unauth = get(fuzzed_url)
+        if fuzzed_unauth is not None and fuzzed_unauth.status_code == 200 and \
+                similarity(fuzzed.text, fuzzed_unauth.text) >= SAME_AS_UNAUTH:
+            continue
 
-    We use a well-known nil UUID and a random UUID. If either returns a
-    200 with different content, access control on UUID-keyed objects may
-    be missing.
-    """
-    findings      = []
-    parsed, params = _extract_params(target_url)
-
-    original_resp = get(target_url, cookie=cookie)
-    if original_resp is None:
-        return findings
-
-    test_uuids = [
-        "00000000-0000-0000-0000-000000000001",  # common seed account ID
-        str(uuid.uuid4()),                        # random UUID
-    ]
-
-    for test_uuid in test_uuids:
-        fuzzed_url  = _rebuild_url(parsed, params, param_name, test_uuid)
-        fuzzed_resp = get(fuzzed_url, cookie=cookie)
-
-        if fuzzed_resp and _looks_like_different_object(original_resp, fuzzed_resp):
-            findings.append(finding(
-                title       = f"Potential IDOR via UUID '{param_name}' Parameter",
-                severity    = HIGH,
-                description = (
-                    f"Substituting the UUID in '{param_name}' returned a different "
-                    f"200 response, suggesting the server returned a different object "
-                    f"without verifying ownership."
-                ),
-                impact      = "Access to another user's data or resources without authorisation.",
-                remediation = (
-                    "Validate that the authenticated user owns the object identified by "
-                    "the UUID on every request. UUID unpredictability is not a security control."
-                ),
-                evidence    = (
-                    f"Original UUID: {original_value} | "
-                    f"Test UUID: {test_uuid} | "
-                    f"Response size changed: {len(original_resp.text)} -> {len(fuzzed_resp.text)} bytes"
-                ),
-            ))
-            break
+        findings.append(finding(
+            title       = f"Potential IDOR via '{param}' Parameter",
+            severity    = MEDIUM,
+            confidence  = TENTATIVE,
+            description = (
+                f"Changing {param}={value} to {param}={candidate} on {path} returned a different object "
+                f"that is only available to authenticated sessions. The scanner cannot tell whether "
+                f"that object belongs to the test account."
+            ),
+            impact      = (
+                "If the returned object belongs to another user, an attacker can access other users' "
+                "data by iterating the identifier."
+            ),
+            remediation = (
+                "Enforce object-level authorisation on every request. Never rely on identifiers "
+                "being hard to guess."
+            ),
+            evidence    = (
+                f"{param}={value}: {len(authed.text)} bytes | {param}={candidate}: {len(fuzzed.text)} bytes\n"
+                f"Verify ownership manually, or re-run with --cookie2 (a second account) for a direct test."
+            ),
+            url         = fuzzed_url,
+        ))
+        break
 
     return findings
 
@@ -196,125 +168,98 @@ def _looks_like_real_token(value):
     # Real secrets are long and high-entropy. Short or low-variety
     # strings (like UI labels) don't qualify.
     value = value.strip()
-    if len(value) < 20:
-        return False
-    unique_chars = len(set(value))
-    return unique_chars >= 10
+    return len(value) >= 20 and len(set(value)) >= 10
 
 
-def _check_unauthenticated_access(target_url):
+def _check_unauthenticated_json(target_url):
     """
-    Check whether JSON API endpoints leak sensitive data without auth.
-
-    Restricted to responses that are actually JSON — running this against
-    arbitrary HTML pages caused false positives on UI labels like
-    '"email":{"title":"Email"}' (a social share button) and unrelated
-    analytics tokens embedded in page scripts.
+    Does a JSON endpoint hand out e-mail addresses or secrets to a
+    logged-out visitor? Restricted to genuine JSON responses, and to values
+    that look like the real thing rather than just a matching key name.
     """
     findings = []
 
-    resp = get(target_url, cookie=None)
-    if resp is None or resp.status_code != 200 or len(resp.text) <= 200:
+    resp = get(target_url)
+    if resp is None or resp.status_code != 200:
+        return findings
+    if "json" not in resp.headers.get("Content-Type", "").lower():
         return findings
 
-    content_type = resp.headers.get("Content-Type", "")
-    if "json" not in content_type.lower():
-        return findings  # Only evaluate genuine API/JSON responses
-
     try:
-        import json as json_module
-        data = json_module.loads(resp.text)
+        data = json.loads(resp.text)
     except ValueError:
-        return findings  # Not valid JSON despite the header — skip
+        return findings
 
-    # Walk the parsed JSON looking for keys with values that actually
-    # look like sensitive data, not just a matching key name.
-    sensitive_keys = {"email", "username", "user_id", "account", "password", "token", "api_key"}
+    secret_keys = {"password", "passwd", "token", "api_key", "apikey", "secret", "access_token"}
 
-    def _scan(node):
+    def _scan(node, depth=0):
         hits = []
+        if depth > 8:
+            return hits
         if isinstance(node, dict):
             for key, value in node.items():
-                key_lower = key.lower()
-                if key_lower in sensitive_keys and isinstance(value, str):
-                    if key_lower == "email" and _looks_like_real_email(value):
-                        hits.append((key, value))
-                    elif key_lower in ("token", "api_key", "password") and _looks_like_real_token(value):
-                        hits.append((key, value))
-                    elif key_lower in ("username", "user_id", "account") and value.strip():
-                        hits.append((key, value))
-                hits.extend(_scan(value))
+                k = str(key).lower()
+                if isinstance(value, str):
+                    if k in ("email", "user_email", "mail") and _looks_like_real_email(value):
+                        hits.append((key, redact.email(value)))
+                    elif k in secret_keys and _looks_like_real_token(value):
+                        hits.append((key, redact.secret(value)))
+                hits.extend(_scan(value, depth + 1))
         elif isinstance(node, list):
-            for item in node:
-                hits.extend(_scan(item))
+            for item in node[:200]:
+                hits.extend(_scan(item, depth + 1))
         return hits
 
     matches = _scan(data)
-
     if matches:
-        sample = ", ".join(f"{k}={v[:30]}" for k, v in matches[:3])
+        sample = ", ".join(f"{k}={v}" for k, v in matches[:3])
         findings.append(finding(
-            title       = "Sensitive Data Accessible Without Authentication",
-            severity    = HIGH,
+            title       = "Sensitive Data in Unauthenticated JSON Response",
+            severity    = MEDIUM,
+            confidence  = TENTATIVE,
             description = (
-                "A JSON API endpoint returned fields containing what appears to be "
-                "real user data without requiring authentication."
+                "A JSON endpoint returned e-mail addresses or secret-looking values "
+                "without requiring authentication."
             ),
             impact      = (
-                "Any unauthenticated user can access potentially sensitive data. "
-                "This may constitute a data breach depending on the content exposed."
+                "Any unauthenticated visitor can read this data. Depending on what it is, "
+                "this may constitute a personal data disclosure."
             ),
             remediation = (
-                        "Require authentication on all endpoints that return user data. "
-                        "Return 401 for unauthenticated requests and 403 for unauthorised ones."
-                    ),
-                    evidence    = f"Fields found: {sample}",
-                ))
+                "Require authentication on endpoints that return user data. "
+                "Return 401 for unauthenticated requests and 403 for unauthorised ones."
+            ),
+            evidence    = f"{len(matches)} field(s), e.g. {sample}",
+            url         = target_url,
+        ))
 
     return findings
 
-    return findings
 
-
-def run(target_url, cookie=None):
+def run(target_url, points=None, cookie=None, cookie2=None, not_found=None):
     print(f"{Fore.CYAN}[*] Testing for IDOR vulnerabilities...{Style.RESET_ALL}")
 
+    findings = _check_unauthenticated_json(target_url)
+
     if not cookie:
-        print(f"{Fore.YELLOW}    [i] No --cookie provided. Auth-dependent IDOR checks limited.{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}    [i] No --cookie supplied: IDOR needs an authenticated session, "
+              f"object-level checks skipped{Style.RESET_ALL}")
+    else:
+        id_points = []
+        for url, param in (points or []):
+            value = get_param(url, param)
+            if re.fullmatch(r"\d+", value) or UUID_PATTERN.match(value) or param.lower() in ID_PARAM_NAMES:
+                id_points.append((url, param))
 
-    findings        = []
-    parsed, params  = _extract_params(target_url)
+        if not id_points:
+            print(f"{Fore.YELLOW}    [i] No ID-like parameters found to test. Point -u at a URL such as "
+                  f"/account/orders?id=123{Style.RESET_ALL}")
+        if not cookie2 and id_points:
+            print(f"{Fore.YELLOW}    [i] Tip: add --cookie2 (a second account) for a direct cross-account test"
+                  f"{Style.RESET_ALL}")
 
-    if not params:
-        print(f"{Fore.YELLOW}    [i] No query parameters found in URL to fuzz{Style.RESET_ALL}")
-        unauth = _check_unauthenticated_access(target_url)
-        for f in unauth:
-            findings.append(f)
-            print(f"  {badge(f['severity'])} {f['title']}")
-        return findings
-
-    for param_name, values in params.items():
-        original_value = values[0] if values else ""
-
-        # Numeric ID
-        if re.match(r"^\d+$", original_value):
-            hits = _test_numeric_id(target_url, param_name, original_value, cookie)
-            findings.extend(hits)
-
-        # UUID
-        elif UUID_PATTERN.match(original_value):
-            hits = _test_uuid_param(target_url, param_name, original_value, cookie)
-            findings.extend(hits)
-
-        # Known ID param name with an unrecognised value format
-        elif param_name.lower() in ID_PARAM_NAMES:
-            # Try numeric substitution anyway with small integers
-            hits = _test_numeric_id(target_url, param_name, "1", cookie)
-            findings.extend(hits)
-
-    # Also check for unauth access regardless of params
-    unauth = _check_unauthenticated_access(target_url)
-    findings.extend(unauth)
+        for url, param in id_points:
+            findings.extend(_test_point(url, param, cookie, cookie2, not_found))
 
     for f in findings:
         print(f"  {badge(f['severity'])} {f['title']}")

@@ -1,37 +1,44 @@
 # Terminal summary and JSON export.
 
 import json
+import os
+from collections import Counter
+
 from colorama import Fore, Style
+
+from reporter.common import collect_findings
 from utils.pathsafe import safe_output_path
 
 
+def write_private(path, text):
+    """
+    Write a report readable by the current user only (0600 on POSIX).
+    Reports contain usernames, vulnerability details and occasionally
+    credentials. They should not be world-readable on a shared box.
+    """
+    safe_path = safe_output_path(path)
+    fd = os.open(safe_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return safe_path
+
+
 def to_json(results, outfile):
-    safe_path = safe_output_path(outfile)
-    with open(safe_path, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2, default=str)
+    # Raw page HTML is not part of the report: it bloats the file and can
+    # carry personal data that has nothing to do with any finding.
+    export = {k: v for k, v in results.items() if k != "html"}
+    export["findings"] = collect_findings(results)
+    safe_path = write_private(outfile, json.dumps(export, indent=2, default=str))
     print(f"{Fore.GREEN}[+] JSON report written to {safe_path}{Style.RESET_ALL}")
 
 
-def _collect_findings(results):
-    keys = [
-        "header_findings", "ssl_findings", "injection_findings",
-        "traversal_findings", "idor_findings", "fileupload_findings",
-        "authbypass_findings", "app_findings", "misconfigurations_findings",
-        "infodisclosure_findings", "bizlogic_findings", "auth_findings",
-        "waf_findings",
-    ]
-    return [f for k in keys for f in results.get(k, [])]
-
-
 def summary(results):
-    from collections import Counter
-
     print(f"\n{Fore.CYAN}{'-' * 60}{Style.RESET_ALL}")
     print(f"{Fore.CYAN}  SUMMARY{Style.RESET_ALL}")
     print(f"{Fore.CYAN}{'-' * 60}{Style.RESET_ALL}")
 
     if results.get("aborted"):
-        print(f"{Fore.RED}Scan aborted — target is not WordPress.{Style.RESET_ALL}")
+        print(f"{Fore.RED}Scan aborted: {results['aborted']}{Style.RESET_ALL}")
         return
 
     recon   = results.get("recon", {})
@@ -39,38 +46,39 @@ def summary(results):
     users   = results.get("enumeration", {}).get("users", [])
     plugins = results.get("plugins", {})
     themes  = results.get("themes", {})
-    core_v  = results.get("core_vulnerabilities", [])
 
-    plugin_cves = sum(len(p.get("vulnerabilities", [])) for p in plugins.values())
-    theme_cves  = sum(len(t.get("vulnerabilities", [])) for t in themes.values())
-
-    all_findings = _collect_findings(results)
+    all_findings = collect_findings(results)
     sev_counts   = Counter(f.get("severity") for f in all_findings)
+    tentative    = sum(1 for f in all_findings if f.get("confidence") == "Tentative")
 
     if recon.get("version"):
-        print(f"WordPress version : {recon['version']}")
+        print(f"WordPress version : {recon['version']} (via {recon.get('version_source')})")
     if waf.get("name"):
         print(f"WAF               : {waf['name']}")
     if users:
         print(f"Users found       : {len(users)}")
     if plugins:
-        print(f"Plugins detected  : {len(plugins)}  ({plugin_cves} CVEs)")
+        unknown = sum(1 for p in plugins.values() if not p.get("version"))
+        print(f"Plugins detected  : {len(plugins)}" + (f"  ({unknown} with unknown version)" if unknown else ""))
     if themes:
-        print(f"Themes detected   : {len(themes)}  ({theme_cves} CVEs)")
-    if core_v:
-        print(f"Core CVEs         : {len(core_v)}")
+        print(f"Themes detected   : {len(themes)}")
 
     print()
-    colors = {
-        "Critical": Fore.RED, "High": Fore.RED,
-        "Medium": Fore.YELLOW, "Low": Fore.BLUE, "Info": Fore.CYAN,
-    }
+    colors = {"Critical": Fore.RED, "High": Fore.RED, "Medium": Fore.YELLOW, "Low": Fore.BLUE, "Info": Fore.CYAN}
     for sev in ["Critical", "High", "Medium", "Low", "Info"]:
         count = sev_counts.get(sev, 0)
         if count:
             print(f"  {colors[sev]}{sev:<10}{Style.RESET_ALL}: {count}")
+    if not all_findings:
+        print("  No findings.")
+    if tentative:
+        print(f"\n  {tentative} finding(s) are Tentative and need manual verification.")
 
-    if results.get("enumeration", {}).get("xmlrpc_enabled"):
-        print(f"\n{Fore.RED}xmlrpc.php: ENABLED{Style.RESET_ALL}")
+    # What was not tested matters as much as what was found.
+    gaps = [c for c in results.get("coverage", []) if c["status"] != "ok"]
+    if gaps:
+        print(f"\n{Fore.YELLOW}  Not fully tested ({len(gaps)}):{Style.RESET_ALL}")
+        for c in gaps:
+            print(f"   - [{c['status']}] {c['check']}: {c['note']}")
 
     print(f"{Fore.CYAN}{'-' * 60}{Style.RESET_ALL}")
