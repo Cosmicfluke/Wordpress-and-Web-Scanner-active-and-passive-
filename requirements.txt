@@ -1,3 +1,5 @@
-colorama
-requests
-packaging
+requests>=2.31
+colorama>=0.4.6
+packaging>=23.0
+# Optional: lets stealth mode accept brotli-compressed responses.
+# brotli>=1.1
